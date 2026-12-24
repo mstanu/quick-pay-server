@@ -15,7 +15,8 @@ const app = express();
 
 const allowedOrigins = [
   "http://localhost:5173",
-  "https://quick-pay-mauve.vercel.app"
+  "https://quick-pay-mauve.vercel.app",
+  "https://quick-pay-1.onrender.com"
 ];
 
 app.use(cors({
