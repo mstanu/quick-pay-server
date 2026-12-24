@@ -24,7 +24,7 @@ const port = process.env.PORT || 5000;
 
 const allowedOrigins = [
   "http://localhost:5173",
-  "https://quickpay-cash.netlify.app"
+  "https://quick-pay-mauve.vercel.app"
 ];
 
 app.use(cors({
