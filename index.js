@@ -12,6 +12,14 @@ const { Server } = require("socket.io");
 // const port = process.env.PORT || 5000;
 
 const app = express();
+
+app.get("/", (req, res) => {
+  res.status(200).json({
+    success: true,
+    message: "QuickPay Server is running!",
+    status: "Online"
+  });
+});
 const port = process.env.PORT || 5000;
 
 const allowedOrigins = [
