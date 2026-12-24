@@ -772,9 +772,12 @@ app.get("/api/agent/transactions", verifyToken, async (req, res) => {
 });
 
 app.get("/", (req, res) => {
-  res.send("QuickPay Server");
+  res.status(200).json({
+    success: true,
+    message: "QuickPay Server is running!",
+    status: "Online"
+  });
 });
-
 
 server.listen(port, () => {
   console.log(`QuickPay Server is running on port ${port}`);
