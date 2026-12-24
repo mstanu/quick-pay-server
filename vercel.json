@@ -1,17 +1,15 @@
+
 {
   "version": 2,
   "functions": {
     "api/[...path].js": {
       "maxDuration": 60
-    },
-    "api/socket-io.js": {
-      "maxDuration": 300
     }
   },
   "rewrites": [
     {
-      "source": "/",
-      "destination": "/api/health"
+      "source": "/(.*)",
+      "destination": "/api/[...path]"
     }
   ]
 }
