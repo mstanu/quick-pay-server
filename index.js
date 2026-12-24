@@ -21,65 +21,91 @@ const allowedOrigins = [
 app.use(cors({
   origin: function (origin, callback) {
     if (!origin || allowedOrigins.includes(origin)) {
-      callback(null, true);
-    } else {
-      callback(new Error("Not allowed by CORS"));
+      return callback(null, true);
     }
+
+    return callback(new Error("Not allowed by CORS"));
   },
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization"],
   credentials: true
 }));
 
-app.use(express.json());
-
+app.use(express.json({ limit: "1mb" }));
 
 // =====================================
 // 2. MONGODB CONNECTION
 // =====================================
 
-const MONGO_URI = `mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASS}@cluster0.tqhjpka.mongodb.net/quickpay?retryWrites=true&w=majority&appName=Cluster0`;
+const MONGO_URI = process.env.MONGO_URI ||
+  `mongodb+srv://${encodeURIComponent(process.env.DB_USER || "")}:${encodeURIComponent(process.env.DB_PASS || "")}@cluster0.tqhjpka.mongodb.net/quickpay?retryWrites=true&w=majority&appName=Cluster0`;
 
-let dbConnectionPromise;
+let dbConnectionPromise = null;
 
 async function connectDB() {
   if (mongoose.connection.readyState === 1) {
     return;
   }
 
+  if (!process.env.MONGO_URI &&
+      (!process.env.DB_USER || !process.env.DB_PASS)) {
+    throw new Error("MongoDB environment variables are missing");
+  }
+
   if (!dbConnectionPromise) {
-    dbConnectionPromise = mongoose.connect(MONGO_URI)
-      .then(() => {
-        console.log("MongoDB connected");
-      })
-      .catch((error) => {
-        dbConnectionPromise = null;
-        console.error("MongoDB connection error:", error);
-        throw error;
-      });
+    dbConnectionPromise = mongoose.connect(MONGO_URI, {
+      serverSelectionTimeoutMS: 15000,
+      connectTimeoutMS: 15000,
+      maxPoolSize: 10,
+      bufferCommands: false
+    })
+    .then(() => {
+      console.log("MongoDB connected successfully");
+    })
+    .catch((error) => {
+      dbConnectionPromise = null;
+      console.error("MongoDB connection error:", error.message);
+      throw error;
+    });
   }
 
   return dbConnectionPromise;
 }
 
-// Connect to DB before handling API requests
+// Health check: does not require MongoDB
+app.get("/api/health", (req, res) => {
+  res.status(200).json({
+    success: true,
+    message: "QuickPay API is running",
+    database: mongoose.connection.readyState === 1
+      ? "Connected"
+      : "Not connected"
+  });
+});
+
+// Database middleware
 app.use(async (req, res, next) => {
   try {
     await connectDB();
     next();
   } catch (error) {
-    res.status(503).json({
-      message: "Database connection failed"
-    });
+    console.error("Database middleware error:", error.message);
+
+    if (!res.headersSent) {
+      return res.status(503).json({
+        success: false,
+        message: "Database connection failed"
+      });
+    }
   }
 });
-
 
 // =====================================
 // 3. DATABASE SCHEMAS
 // =====================================
 
-// User Schema
+// USER SCHEMA
+
 const UserSchema = new mongoose.Schema({
   name: {
     type: String,
@@ -99,7 +125,8 @@ const UserSchema = new mongoose.Schema({
     type: String,
     required: true,
     unique: true,
-    lowercase: true
+    lowercase: true,
+    trim: true
   },
   nid: {
     type: String,
@@ -129,7 +156,8 @@ const User = mongoose.models.User ||
   mongoose.model("User", UserSchema);
 
 
-// Transaction Schema
+// TRANSACTION SCHEMA
+
 const TransactionSchema = new mongoose.Schema({
   senderId: {
     type: mongoose.Schema.Types.ObjectId,
@@ -170,7 +198,8 @@ const Transaction = mongoose.models.Transaction ||
   mongoose.model("Transaction", TransactionSchema);
 
 
-// Notification Schema
+// NOTIFICATION SCHEMA
+
 const NotificationSchema = new mongoose.Schema({
   userId: {
     type: mongoose.Schema.Types.ObjectId,
@@ -195,7 +224,8 @@ const Notification = mongoose.models.Notification ||
   mongoose.model("Notification", NotificationSchema);
 
 
-// Request Schema
+// REQUEST SCHEMA
+
 const RequestSchema = new mongoose.Schema({
   agentId: {
     type: mongoose.Schema.Types.ObjectId,
@@ -231,7 +261,7 @@ const Request = mongoose.models.Request ||
 // =====================================
 
 const sendNotification = async (userId, message) => {
-  await Notification.create({
+  return await Notification.create({
     userId,
     message
   });
@@ -264,6 +294,12 @@ const verifyToken = (req, res, next) => {
   if (!token) {
     return res.status(401).json({
       message: "Unauthorized"
+    });
+  }
+
+  if (!process.env.ACCESS_TOKEN_SECRET) {
+    return res.status(500).json({
+      message: "JWT secret is not configured"
     });
   }
 
@@ -330,10 +366,12 @@ app.post("/api/auth/register", async (req, res) => {
       });
     }
 
+    const normalizedEmail = String(email).trim().toLowerCase();
+
     const existingUser = await User.findOne({
       $or: [
         { mobile },
-        { email: email.toLowerCase() },
+        { email: normalizedEmail },
         { nid }
       ]
     });
@@ -344,13 +382,13 @@ app.post("/api/auth/register", async (req, res) => {
       });
     }
 
-    const hashedPin = await bcrypt.hash(pin, 10);
+    const hashedPin = await bcrypt.hash(String(pin), 10);
 
     const newUser = new User({
       name,
       pin: hashedPin,
       mobile,
-      email: email.toLowerCase(),
+      email: normalizedEmail,
       nid,
       accountType,
       balance: accountType === "agent" ? 100000 : 40,
@@ -366,6 +404,12 @@ app.post("/api/auth/register", async (req, res) => {
 
   } catch (error) {
     console.error("Registration Error:", error);
+
+    if (error.code === 11000) {
+      return res.status(400).json({
+        message: "Mobile, email or NID already exists"
+      });
+    }
 
     res.status(500).json({
       message: "Error registering user"
@@ -407,16 +451,13 @@ app.post("/api/auth/login", async (req, res) => {
       });
     }
 
-    if (
-      user.accountType === "agent" &&
-      !user.isApproved
-    ) {
+    if (user.accountType === "agent" && !user.isApproved) {
       return res.status(403).json({
         message: "Your agent account is not approved"
       });
     }
 
-    const isMatch = await bcrypt.compare(pin, user.pin);
+    const isMatch = await bcrypt.compare(String(pin), user.pin);
 
     if (!isMatch) {
       return res.status(400).json({
@@ -472,6 +513,8 @@ app.get("/api/users/me", verifyToken, async (req, res) => {
     res.json(user);
 
   } catch (error) {
+    console.error("Current User Error:", error);
+
     res.status(500).json({
       message: "Error fetching user details"
     });
@@ -503,9 +546,11 @@ app.post(
       }
 
       const sender = await User.findById(req.user.userId);
+
       const recipient = await User.findOne({
         mobile: recipientMobile
       });
+
       const admin = await User.findOne({
         accountType: "admin"
       });
@@ -642,7 +687,10 @@ app.post(
         });
       }
 
-      const isPinCorrect = await bcrypt.compare(pin, agent.pin);
+      const isPinCorrect = await bcrypt.compare(
+        String(pin),
+        agent.pin
+      );
 
       if (!isPinCorrect) {
         return res.status(400).json({
@@ -736,7 +784,10 @@ app.post(
         });
       }
 
-      const isPinCorrect = await bcrypt.compare(pin, user.pin);
+      const isPinCorrect = await bcrypt.compare(
+        String(pin),
+        user.pin
+      );
 
       if (!isPinCorrect) {
         return res.status(400).json({
@@ -863,6 +914,8 @@ app.get(
       res.status(200).json(notifications);
 
     } catch (error) {
+      console.error("Notifications Error:", error);
+
       res.status(500).json({
         message: "Failed to fetch notifications"
       });
@@ -891,6 +944,8 @@ app.put(
       });
 
     } catch (error) {
+      console.error("Read Notifications Error:", error);
+
       res.status(500).json({
         message: "Failed to mark notifications as read"
       });
@@ -923,6 +978,8 @@ const verifyAdmin = async (req, res, next) => {
     next();
 
   } catch (error) {
+    console.error("Admin Verification Error:", error);
+
     res.status(500).json({
       message: "Admin verification failed"
     });
@@ -1022,6 +1079,8 @@ app.post(
       });
 
     } catch (error) {
+      console.error("Approve Agent Error:", error);
+
       res.status(500).json({
         message: "Error approving agent"
       });
@@ -1063,6 +1122,8 @@ app.post(
       });
 
     } catch (error) {
+      console.error("Block User Error:", error);
+
       res.status(500).json({
         message: "Error blocking user"
       });
@@ -1090,6 +1151,8 @@ app.get(
       res.status(200).json(pendingRequests);
 
     } catch (error) {
+      console.error("Pending Requests Error:", error);
+
       res.status(500).json({
         message: "Failed to fetch pending requests"
       });
@@ -1134,6 +1197,7 @@ app.put(
 
       if (request.type === "cash-request") {
         agent.balance += request.amount;
+
       } else if (request.type === "withdraw-request") {
         if (agent.balance < request.amount) {
           return res.status(400).json({
@@ -1209,6 +1273,8 @@ app.put(
       });
 
     } catch (error) {
+      console.error("Reject Request Error:", error);
+
       res.status(500).json({
         message: "Failed to reject request"
       });
@@ -1248,6 +1314,8 @@ app.get(
       res.status(200).json(transactions);
 
     } catch (error) {
+      console.error("Admin Transactions Error:", error);
+
       res.status(500).json({
         message: "Failed to fetch transactions"
       });
@@ -1304,6 +1372,8 @@ app.get(
       res.status(200).json(response);
 
     } catch (error) {
+      console.error("Balance Error:", error);
+
       res.status(500).json({
         message: "Failed to retrieve balance"
       });
@@ -1363,6 +1433,8 @@ app.post(
       });
 
     } catch (error) {
+      console.error("Cash Request Error:", error);
+
       res.status(500).json({
         message: "Failed to request cash"
       });
@@ -1428,6 +1500,8 @@ app.post(
       });
 
     } catch (error) {
+      console.error("Withdraw Request Error:", error);
+
       res.status(500).json({
         message: "Failed to request withdrawal"
       });
@@ -1460,7 +1534,9 @@ app.get(
 
       const requests = await Request.find({
         agentId
-      }).sort({ createdAt: -1 }).limit(100);
+      })
+        .sort({ createdAt: -1 })
+        .limit(100);
 
       const transactions = await Transaction.find({
         $or: [
@@ -1523,6 +1599,10 @@ app.use((req, res) => {
 app.use((err, req, res, next) => {
   console.error("Server Error:", err.message);
 
+  if (res.headersSent) {
+    return next(err);
+  }
+
   res.status(500).json({
     success: false,
     message: "Internal server error"
@@ -1531,7 +1611,15 @@ app.use((err, req, res, next) => {
 
 
 // =====================================
-// 30. VERCEL EXPORT
+// 30. EXPORT & LOCAL SERVER
 // =====================================
 
 module.exports = app;
+
+if (require.main === module) {
+  const PORT = process.env.PORT || 5000;
+
+  app.listen(PORT, () => {
+    console.log(`QuickPay Server is running on port ${PORT}`);
+  });
+}
